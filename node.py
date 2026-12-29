@@ -15,15 +15,19 @@ messages = []
 seen = set()
 delivered_counts = {}
 pending = {}
+
+store = {}
+write_counters = {}
+
 lock = threading.Lock()
 
 
-def send_to_peer(peer, message):
+def send_to_peer(peer, message, endpoint="/receive"):
     while True:
         try:
             data = json.dumps(message).encode()
             request = urllib.request.Request(
-                f"http://{peer}/receive",
+                f"http://{peer}{endpoint}",
                 data=data,
                 headers={"Content-Type": "application/json"},
                 method="POST"
@@ -35,11 +39,11 @@ def send_to_peer(peer, message):
             time.sleep(0.5)
 
 
-def broadcast(message):
+def broadcast(message, endpoint="/receive"):
     for peer in PEERS:
         threading.Thread(
             target=send_to_peer,
-            args=(peer, message),
+            args=(peer, message, endpoint),
             daemon=True
         ).start()
 
@@ -86,6 +90,76 @@ def process_pending():
             break
 
 
+def clock_before(x, y):
+    nodes = set(x) | set(y)
+
+    less_or_equal = all(
+        x.get(node, 0) <= y.get(node, 0)
+        for node in nodes
+    )
+
+    strictly_less = any(
+        x.get(node, 0) < y.get(node, 0)
+        for node in nodes
+    )
+
+    return less_or_equal and strictly_less
+
+
+def clock_equal(x, y):
+    nodes = set(x) | set(y)
+
+    return all(
+        x.get(node, 0) == y.get(node, 0)
+        for node in nodes
+    )
+
+
+def merge_version(key, version):
+    versions = store.get(key, [])
+    new_clock = version["vc"]
+
+    write_counters[key] = max(
+        write_counters.get(key, 0),
+        new_clock.get(NODE_ID, 0)
+    )
+
+    for existing in versions:
+        old_clock = existing["vc"]
+
+        if clock_equal(new_clock, old_clock):
+            return
+
+        if clock_before(new_clock, old_clock):
+            return
+
+    remaining = [
+        existing
+        for existing in versions
+        if not clock_before(existing["vc"], new_clock)
+    ]
+
+    remaining.append(version)
+    store[key] = remaining
+
+
+def create_version(key, value, context):
+    new_clock = dict(context)
+
+    counter = max(
+        write_counters.get(key, 0),
+        new_clock.get(NODE_ID, 0)
+    ) + 1
+
+    write_counters[key] = counter
+    new_clock[NODE_ID] = counter
+
+    return {
+        "value": value,
+        "vc": new_clock
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -107,7 +181,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 result = list(messages)
+
             return self.reply(200, {"messages": result})
+
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+
+            with lock:
+                versions = list(store.get(key, []))
+
+            return self.reply(200, {"versions": versions})
 
         self.reply(404, {"error": "not implemented"})
 
@@ -151,9 +234,40 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
+        if self.path == "/replicate":
+            body = self.body()
+
+            with lock:
+                merge_version(body["key"], body["version"])
+
+            return self.reply(200, {"ok": True})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = self.path[len("/kv/"):]
+            body = self.body()
+
+            with lock:
+                version = create_version(
+                    key,
+                    body["value"],
+                    body.get("context", {})
+                )
+
+                merge_version(key, version)
+
+            broadcast(
+                {
+                    "key": key,
+                    "version": version
+                },
+                "/replicate"
+            )
+
+            return self.reply(200, version)
+
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
