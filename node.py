@@ -13,6 +13,8 @@ lamport = 0
 vc = {NODE_ID: 0}
 messages = []
 seen = set()
+delivered_counts = {}
+pending = {}
 lock = threading.Lock()
 
 
@@ -40,6 +42,48 @@ def broadcast(message):
             args=(peer, message),
             daemon=True
         ).start()
+
+
+def can_deliver(message):
+    return all(
+        delivered_counts.get(node, 0) >= count
+        for node, count in message["seen"].items()
+    )
+
+
+def add_to_log(message):
+    messages.append(message)
+    seen.add(message["id"])
+
+    sender = message["from"]
+    delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
+
+
+def deliver_message(message):
+    global lamport
+
+    lamport = max(lamport, message["lamport"]) + 1
+
+    for node, counter in message["vc"].items():
+        vc[node] = max(vc.get(node, 0), counter)
+
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+
+    add_to_log(message)
+
+
+def process_pending():
+    while True:
+        progress = False
+
+        for message_id, message in list(pending.items()):
+            if can_deliver(message):
+                del pending[message_id]
+                deliver_message(message)
+                progress = True
+
+        if not progress:
+            break
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -82,11 +126,12 @@ class Handler(BaseHTTPRequestHandler):
                     "text": body["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
-                    "vc": dict(vc)
+                    "vc": dict(vc),
+                    "seen": dict(delivered_counts)
                 }
 
-                seen.add(message["id"])
-                messages.append(message)
+                add_to_log(message)
+                process_pending()
 
             broadcast(message)
             return self.reply(200, message)
@@ -95,16 +140,14 @@ class Handler(BaseHTTPRequestHandler):
             message = self.body()
 
             with lock:
-                if message["id"] not in seen:
-                    lamport = max(lamport, message["lamport"]) + 1
+                message_id = message["id"]
 
-                    for node, counter in message["vc"].items():
-                        vc[node] = max(vc.get(node, 0), counter)
-
-                    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
-
-                    seen.add(message["id"])
-                    messages.append(message)
+                if message_id not in seen and message_id not in pending:
+                    if can_deliver(message):
+                        deliver_message(message)
+                        process_pending()
+                    else:
+                        pending[message_id] = message
 
             return self.reply(200, {"ok": True})
 
